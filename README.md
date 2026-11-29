@@ -43,17 +43,17 @@ jobs:
   code-quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Checkout Thurayya AI Code Quality
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: Thurayya-Studio/thurayya-ai-code-quality
           path: .ai-quality-tool
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 

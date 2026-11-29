@@ -250,8 +250,19 @@ def run_deterministic_unity_checks(changed_paths: list[str], diff_text: str) -> 
 def http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                raise RuntimeError(f"HTTP {status} empty body from {url}")
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"HTTP {status} non-JSON from {url}: {raw[:300]}") from exc
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body[:300]}") from exc
 
 
 def load_repo_guidelines(max_chars: int = 6000) -> str:
@@ -353,26 +364,49 @@ def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple
 
 def call_github_models(system_prompt: str, user_prompt: str, token: str) -> tuple[str, str]:
     model = os.environ.get("GITHUB_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini"
-    url = "https://models.github.ai/inference/chat/completions"
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
+    org_name = repo_slug.split("/", 1)[0] if "/" in repo_slug else ""
+
+    endpoints: list[tuple[str, str]] = [
+        ("https://models.github.ai/inference/chat/completions", model),
+    ]
+    if org_name:
+        endpoints.append((f"https://models.github.ai/orgs/{org_name}/inference/chat/completions", model))
+    short_model = model.split("/", 1)[1] if "/" in model else model
+    endpoints.append(("https://models.inference.ai.azure.com/chat/completions", short_model))
+
     headers = {
+        "Accept": "application/vnd.github+json",
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "thurayya-ai-code-quality",
     }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 2500,
-    }
-    resp = http_post_json(url, headers, payload)
-    choices = resp.get("choices", [])
-    if not choices:
-        raise RuntimeError(f"GitHub Models returned no choices: {resp}")
-    text = choices[0]["message"]["content"].strip()
-    return f"GitHub Models (`{model}`)", text
+
+    attempt_errors: list[str] = []
+    for url, model_id in endpoints:
+        payload = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 2500,
+        }
+        try:
+            resp = http_post_json(url, headers, payload)
+            choices = resp.get("choices", [])
+            if not choices:
+                raise RuntimeError(f"No choices returned from {url}: {str(resp)[:250]}")
+            text = (choices[0].get("message", {}).get("content") or "").strip()
+            if not text:
+                raise RuntimeError(f"Empty message content from {url}")
+            return f"GitHub Models (`{model_id}`)", text
+        except Exception as exc:
+            attempt_errors.append(str(exc))
+
+    raise RuntimeError(" | ".join(attempt_errors))
 
 
 def run_hybrid_ai(
