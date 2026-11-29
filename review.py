@@ -334,14 +334,47 @@ def call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str
     return f"Google Gemini ({model})", text
 
 
+def discover_openrouter_free_models(limit: int = 5) -> list[str]:
+    """
+    Dynamically queries OpenRouter's catalog for currently available :free models
+    so the workflow never breaks when OpenRouter rotates free model slugs.
+    """
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/models",
+        headers={"User-Agent": "thurayya-ai-code-quality"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace")).get("data", [])
+    except Exception:
+        return []
+
+    free_models: list[tuple[int, str]] = []
+    for item in data:
+        model_id = item.get("id") or ""
+        pricing = item.get("pricing") or {}
+        is_free = model_id.endswith(":free") or (
+            str(pricing.get("prompt", "")) in ("0", "0.0")
+            and str(pricing.get("completion", "")) in ("0", "0.0")
+        )
+        if not is_free or not model_id or model_id == "openrouter/free":
+            continue
+        ctx = int(item.get("context_length") or 0)
+        free_models.append((ctx, model_id))
+
+    # Prefer largest context window free models (best for Unity diffs + rubric)
+    free_models.sort(key=lambda pair: pair[0], reverse=True)
+    return [mid for _, mid in free_models[:limit]]
+
+
 def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str, str]:
     configured = os.environ.get("OPENROUTER_MODEL", "").strip()
-    candidate_models = [configured] if configured else [
-        "openrouter/free",
-        "qwen/qwen3-coder:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "google/gemma-3-27b-it:free",
-    ]
+    if configured:
+        candidate_models = [configured]
+    else:
+        candidate_models = ["openrouter/free", *discover_openrouter_free_models(limit=5)]
+
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "Thurayya-Studio/thurayya-ai-code-quality")
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
@@ -352,28 +385,32 @@ def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple
     }
 
     attempt_errors: list[str] = []
+    tried_resolved: set[str] = set()
     for model in candidate_models:
-        payload = {
+        if model in tried_resolved:
+            continue
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.2,
-            "max_tokens": 6000,
+            "max_tokens": 8192,
+            "reasoning": {"effort": "low"},
         }
         try:
             resp = http_post_json(url, headers, payload)
+            used_model = resp.get("model", model)
+            tried_resolved.add(used_model)
             choices = resp.get("choices", [])
             if not choices:
-                raise RuntimeError(f"{model}: no choices returned")
+                raise RuntimeError(f"{used_model}: no choices returned")
             msg = choices[0].get("message") or {}
             text = (msg.get("content") or "").strip()
             if not text:
                 finish = choices[0].get("finish_reason", "unknown")
-                used = resp.get("model", model)
-                raise RuntimeError(f"{used}: empty content (finish_reason={finish})")
-            used_model = resp.get("model", model)
+                raise RuntimeError(f"{used_model}: empty content (finish_reason={finish})")
             return f"OpenRouter (`{used_model}`)", text
         except Exception as exc:
             attempt_errors.append(str(exc))
