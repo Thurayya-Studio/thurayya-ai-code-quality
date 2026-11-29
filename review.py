@@ -335,7 +335,13 @@ def call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str
 
 
 def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str, str]:
-    model = os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free"
+    configured = os.environ.get("OPENROUTER_MODEL", "").strip()
+    candidate_models = [configured] if configured else [
+        "openrouter/free",
+        "qwen/qwen3-coder:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemma-3-27b-it:free",
+    ]
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "Thurayya-Studio/thurayya-ai-code-quality")
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
@@ -344,22 +350,35 @@ def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple
         "HTTP-Referer": f"https://github.com/{repo_slug}",
         "X-Title": "Thurayya AI Code Quality",
     }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 3500,
-    }
-    resp = http_post_json(url, headers, payload)
-    choices = resp.get("choices", [])
-    if not choices:
-        raise RuntimeError(f"OpenRouter returned no choices: {resp}")
-    used_model = resp.get("model", model)
-    text = choices[0]["message"]["content"].strip()
-    return f"OpenRouter (`{used_model}`)", text
+
+    attempt_errors: list[str] = []
+    for model in candidate_models:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 6000,
+        }
+        try:
+            resp = http_post_json(url, headers, payload)
+            choices = resp.get("choices", [])
+            if not choices:
+                raise RuntimeError(f"{model}: no choices returned")
+            msg = choices[0].get("message") or {}
+            text = (msg.get("content") or "").strip()
+            if not text:
+                finish = choices[0].get("finish_reason", "unknown")
+                used = resp.get("model", model)
+                raise RuntimeError(f"{used}: empty content (finish_reason={finish})")
+            used_model = resp.get("model", model)
+            return f"OpenRouter (`{used_model}`)", text
+        except Exception as exc:
+            attempt_errors.append(str(exc))
+
+    raise RuntimeError(" | ".join(attempt_errors))
 
 
 def call_github_models(system_prompt: str, user_prompt: str, token: str) -> tuple[str, str]:
