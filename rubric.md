@@ -68,6 +68,15 @@ If `ARCHITECTURE.md` or `AGENTS.md` excerpts are provided in the review context,
 
 ---
 
+## Accuracy & Signal-to-Noise Rules (Strict)
+
+Before emitting any finding, verify it against these C# / Unity facts to avoid false positives:
+- **Value types (`struct`) are NOT GC allocations**: `Vector2`, `Vector3`, `Vector4`, `Quaternion`, `Color`, `Color32`, `Rect`, `Bounds`, `RaycastHit2D`, and `Random.insideUnitCircle` are stack-allocated `struct`s. **Never** flag `new Vector2(...)` / `new Vector3(...)` as heap/GC allocations. Only flag real heap allocations (reference types like `new SomeClass()`, `new List<T>()`, `new WaitForSeconds()`, LINQ, capturing lambdas, string concatenation, boxing).
+- **C# default accessibility is `private`**: Class fields/methods without an explicit modifier (e.g., `float timer;`) are **`private`** in C# (not Java "package-private"). Never flag implicit `private` members as an encapsulation bug.
+- **High signal, low noise**: Focus on real bugs, Unity performance traps, architectural violations, and maintainability problems. Skip pedantic nitpicks (e.g., adding `sealed` to leaf overrides, redundant null guards on internal constructors, or trivial style preferences). Prefer the top 3–6 highest-impact findings over padding the list.
+
+---
+
 ## Required Output Format
 
 Return clean GitHub-flavored Markdown with this exact structure:
