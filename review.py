@@ -4,8 +4,12 @@ Thurayya Studio — Shared Hybrid Free AI Code Quality Reviewer for GitHub Actio
 
 Provider priority (automatic fallback on missing key or rate-limit/error):
   1. Google Gemini API free tier (GEMINI_API_KEY)
-  2. OpenRouter free models router (OPENROUTER_API_KEY -> openrouter/free)
-  3. GitHub Models built-in (GITHUB_TOKEN with `models: read`, zero setup)
+  2. OpenRouter free models router (OPENROUTER_API_KEY -> openrouter/free + live :free discovery)
+  3. Groq free tier (GROQ_API_KEY -> llama-3.3-70b-versatile / llama-3.1-8b-instant)
+  4. Generic OpenAI-compatible endpoint (AI_API_BASE_URL + AI_API_KEY + AI_MODEL)
+
+Note: GitHub Models (models.github.ai / models.inference.ai.azure.com) was retired on
+July 30, 2026 and is no longer called.
 
 Also runs deterministic Unity checks (missing .meta files, missing script GUIDs
 in prefabs/scenes, banned Find* calls, new static singletons, sprite import rules).
@@ -184,8 +188,9 @@ def run_deterministic_unity_checks(changed_paths: list[str], diff_text: str) -> 
                     }
                 )
 
-        # 3. Pixel-art sprite import settings (.meta)
-        if rel.startswith("Assets/") and rel.endswith(".meta"):
+        # 3. Pixel-art sprite import settings (.meta), excluding third-party plugin packages
+        is_third_party = rel.startswith(("Assets/Plugins/", "Assets/com.diversion.vcs/", "Assets/TextMesh Pro/"))
+        if rel.startswith("Assets/") and rel.endswith(".meta") and not is_third_party:
             text = full_path.read_text(encoding="utf-8", errors="replace")
             if "TextureImporter:" in text and "spriteMode:" in text:
                 ppu_match = re.search(r"spritePixelsToUnits:\s*(\d+(?:\.\d+)?)", text)
@@ -227,8 +232,8 @@ def run_deterministic_unity_checks(changed_paths: list[str], diff_text: str) -> 
                     "name": "Banned Runtime Scene Scan (Find* API)",
                     "category": "Project Architecture / Unity C# Pattern",
                     "location": current_file,
-                    "why": "`FindObjectOfType`/`FindFirstObjectByType` is banned in runtime code per `ARCHITECTURE.md` §1.",
-                    "fix": "Register the service in `GameBootstrapper` and resolve it with `ServiceLocator.Resolve<T>()`, or inject the reference via `[SerializeField]`.",
+                    "why": "`FindObjectOfType`/`FindFirstObjectByType` performs an expensive scene scan and creates hidden coupling in runtime code.",
+                    "fix": "Inject the dependency explicitly via `[SerializeField]` (or your repository's composition root / service locator pattern defined in `ARCHITECTURE.md`).",
                 }
             )
 
@@ -239,8 +244,8 @@ def run_deterministic_unity_checks(changed_paths: list[str], diff_text: str) -> 
                     "name": "New Static Singleton Pattern",
                     "category": "Project Architecture / Design Patterns",
                     "location": current_file,
-                    "why": "New `public static X Instance` singletons are disallowed per `ARCHITECTURE.md` §1.",
-                    "fix": "Use `ServiceLocator.Resolve<T>()` (registered in `GameBootstrapper`) instead of a static `Instance` property.",
+                    "why": "New `public static X Instance` singletons introduce global mutable state and tight coupling.",
+                    "fix": "Inject the reference explicitly via `[SerializeField]` or wire it from the scene composition root per `ARCHITECTURE.md`.",
                 }
             )
 
@@ -316,22 +321,31 @@ def build_user_prompt(scope: str, changed_paths: list[str], diff_text: str, prec
 
 
 def call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str, str]:
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = {
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
-    }
-    resp = http_post_json(url, {"Content-Type": "application/json"}, payload)
-    candidates = resp.get("candidates", [])
-    if not candidates:
-        raise RuntimeError(f"Gemini returned no candidates: {resp}")
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "".join(p.get("text", "") for p in parts).strip()
-    if not text:
-        raise RuntimeError("Gemini returned empty response text")
-    return f"Google Gemini ({model})", text
+    configured = os.environ.get("GEMINI_MODEL", "").strip()
+    candidate_models = [configured] if configured else ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
+    attempt_errors: list[str] = []
+    for model in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+        }
+        try:
+            resp = http_post_json(url, {"Content-Type": "application/json"}, payload)
+            candidates = resp.get("candidates", [])
+            if not candidates:
+                raise RuntimeError(f"{model}: returned no candidates")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if not text:
+                raise RuntimeError(f"{model}: returned empty response text")
+            return f"Google Gemini (`{model}`)", text
+        except Exception as exc:
+            attempt_errors.append(str(exc))
+
+    raise RuntimeError(" | ".join(attempt_errors))
 
 
 def discover_openrouter_free_models(limit: int = 5) -> list[str]:
@@ -418,51 +432,73 @@ def call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> tuple
     raise RuntimeError(" | ".join(attempt_errors))
 
 
-def call_github_models(system_prompt: str, user_prompt: str, token: str) -> tuple[str, str]:
-    model = os.environ.get("GITHUB_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini"
-    repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
-    org_name = repo_slug.split("/", 1)[0] if "/" in repo_slug else ""
-
-    endpoints: list[tuple[str, str]] = [
-        ("https://models.github.ai/inference/chat/completions", model),
-    ]
-    if org_name:
-        endpoints.append((f"https://models.github.ai/orgs/{org_name}/inference/chat/completions", model))
-    short_model = model.split("/", 1)[1] if "/" in model else model
-    endpoints.append(("https://models.inference.ai.azure.com/chat/completions", short_model))
-
+def call_groq(system_prompt: str, user_prompt: str, api_key: str) -> tuple[str, str]:
+    configured = os.environ.get("GROQ_MODEL", "").strip()
+    candidate_models = [configured] if configured else ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
-        "Accept": "application/vnd.github+json",
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        "X-GitHub-Api-Version": "2022-11-28",
+        "Authorization": f"Bearer {api_key}",
         "User-Agent": "thurayya-ai-code-quality",
     }
 
     attempt_errors: list[str] = []
-    for url, model_id in endpoints:
+    for model in candidate_models:
         payload = {
-            "model": model_id,
+            "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.2,
-            "max_tokens": 2500,
+            "max_tokens": 4096,
         }
         try:
             resp = http_post_json(url, headers, payload)
             choices = resp.get("choices", [])
             if not choices:
-                raise RuntimeError(f"No choices returned from {url}: {str(resp)[:250]}")
+                raise RuntimeError(f"{model}: no choices returned")
             text = (choices[0].get("message", {}).get("content") or "").strip()
             if not text:
-                raise RuntimeError(f"Empty message content from {url}")
-            return f"GitHub Models (`{model_id}`)", text
+                raise RuntimeError(f"{model}: empty message content")
+            return f"Groq (`{model}`)", text
         except Exception as exc:
             attempt_errors.append(str(exc))
 
     raise RuntimeError(" | ".join(attempt_errors))
+
+
+def call_openai_compatible(
+    system_prompt: str,
+    user_prompt: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> tuple[str, str]:
+    trimmed = base_url.rstrip("/")
+    url = trimmed if trimmed.endswith("/chat/completions") else f"{trimmed}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "thurayya-ai-code-quality",
+    }
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 4096,
+    }
+    resp = http_post_json(url, headers, payload)
+    choices = resp.get("choices", [])
+    if not choices:
+        raise RuntimeError(f"{model}: no choices returned from {url}")
+    text = (choices[0].get("message", {}).get("content") or "").strip()
+    if not text:
+        raise RuntimeError(f"{model}: empty message content from {url}")
+    return f"OpenAI-Compatible (`{model}`)", text
 
 
 def run_hybrid_ai(
@@ -473,9 +509,11 @@ def run_hybrid_ai(
     prechecks: list[dict[str, str]],
 ) -> tuple[str, str, list[str]]:
     errors: list[str] = []
+    attempted_any = False
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
+        attempted_any = True
         try:
             guidelines = load_repo_guidelines(max_chars=8000)
             prompt = build_user_prompt(scope, changed_paths, diff_text, prechecks, max_diff_chars=80000, repo_guidelines=guidelines)
@@ -486,6 +524,7 @@ def run_hybrid_ai(
 
     openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if openrouter_key:
+        attempted_any = True
         try:
             guidelines = load_repo_guidelines(max_chars=5000)
             prompt = build_user_prompt(scope, changed_paths, diff_text, prechecks, max_diff_chars=48000, repo_guidelines=guidelines)
@@ -494,17 +533,43 @@ def run_hybrid_ai(
         except Exception as exc:
             errors.append(f"OpenRouter failed: {exc}")
 
-    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if github_token:
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        attempted_any = True
         try:
-            guidelines = load_repo_guidelines(max_chars=2500)
-            prompt = build_user_prompt(scope, changed_paths, diff_text, prechecks, max_diff_chars=15000, repo_guidelines=guidelines)
-            provider, text = call_github_models(system_prompt, prompt, github_token)
+            guidelines = load_repo_guidelines(max_chars=4000)
+            prompt = build_user_prompt(scope, changed_paths, diff_text, prechecks, max_diff_chars=24000, repo_guidelines=guidelines)
+            provider, text = call_groq(system_prompt, prompt, groq_key)
             return provider, text, errors
         except Exception as exc:
-            errors.append(f"GitHub Models failed: {exc}")
+            errors.append(f"Groq failed: {exc}")
 
-    return "Deterministic Checks Only (AI providers unavailable)", "", errors
+    compat_url = os.environ.get("AI_API_BASE_URL", "").strip()
+    compat_key = os.environ.get("AI_API_KEY", "").strip()
+    compat_model = os.environ.get("AI_MODEL", "").strip()
+    if compat_url and compat_key and compat_model:
+        attempted_any = True
+        try:
+            guidelines = load_repo_guidelines(max_chars=5000)
+            prompt = build_user_prompt(scope, changed_paths, diff_text, prechecks, max_diff_chars=40000, repo_guidelines=guidelines)
+            provider, text = call_openai_compatible(system_prompt, prompt, compat_url, compat_key, compat_model)
+            return provider, text, errors
+        except Exception as exc:
+            errors.append(f"OpenAI-compatible endpoint failed: {exc}")
+
+    if not attempted_any:
+        return (
+            "Deterministic Checks Only (no AI API key configured)",
+            "",
+            [
+                "No AI provider secret is configured on this repository. "
+                "GitHub Models (models.github.ai) was retired on July 30, 2026. "
+                "Add a free GEMINI_API_KEY, OPENROUTER_API_KEY, or GROQ_API_KEY "
+                "(or AI_API_BASE_URL + AI_API_KEY + AI_MODEL) in Repository Settings -> Secrets and variables -> Actions."
+            ],
+        )
+
+    return "Deterministic Checks Only (AI providers failed)", "", errors
 
 
 def format_report(

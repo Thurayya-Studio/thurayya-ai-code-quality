@@ -4,10 +4,13 @@ Shared free hybrid AI Code Quality reviewer and Unity engineering rubric for **T
 
 ## What's Inside
 - `rubric.md` — Generic Unity + software engineering rubric covering classic programming books (*Clean Code*, *Refactoring*, GoF *Design Patterns*, *Game Programming Patterns*, SOLID), Unity C# patterns, and Unity Prefab & Scene YAML integrity.
-- `review.py` — Zero-dependency Python 3 script that automatically loads your private repo's own `ARCHITECTURE.md` / `AGENTS.md` at runtime, runs deterministic Unity asset/rule pre-checks, and runs a **3-tier free Hybrid AI review**:
-  1. **Google Gemini API** (`GEMINI_API_KEY`, free tier)
-  2. **OpenRouter** (`OPENROUTER_API_KEY`, `openrouter/free` free-token router)
-  3. **GitHub Models** (`GITHUB_TOKEN` with `models: read`, built-in \$0 fallback)
+- `review.py` — Zero-dependency Python 3 script that automatically loads your repo's own `ARCHITECTURE.md` / `AGENTS.md` at runtime, runs deterministic Unity asset/rule pre-checks, and runs a **4-tier Hybrid AI review** (automatic fallback):
+  1. **Google Gemini API** (`GEMINI_API_KEY`, free tier: `gemini-2.5-flash` -> `gemini-2.5-flash-lite`)
+  2. **OpenRouter** (`OPENROUTER_API_KEY`, `openrouter/free` + live `:free` discovery)
+  3. **Groq** (`GROQ_API_KEY`, free tier: `llama-3.3-70b-versatile` -> `llama-3.1-8b-instant`)
+  4. **Generic OpenAI-Compatible Endpoint** (`AI_API_BASE_URL` + `AI_API_KEY` + `AI_MODEL`, e.g. Microsoft Foundry, Mistral, DeepSeek)
+
+> **Note:** GitHub Models (`models.github.ai`) was retired on July 30, 2026 and has been removed. Configure at least one free API key secret above to enable AI Deep Review (deterministic Unity checks always run even with zero keys).
 
 ## Usage in Any Repository
 
@@ -37,7 +40,6 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  models: read
 
 jobs:
   code-quality:
@@ -62,6 +64,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          AI_API_BASE_URL: ${{ secrets.AI_API_BASE_URL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
           TARGET_PATH: ${{ inputs.target_path }}
         run: python3 .ai-quality-tool/review.py
 ```
